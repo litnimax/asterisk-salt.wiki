@@ -1,0 +1,107 @@
+Case
+====
+Imagine that we want to create a way for a customer to confirm his order by phone right after the order is submitted to a CRM / Sales system.
+
+After the order is placed the system must call the customer by phone and present him an IVR menu: "To confirm your order press 1, to cancel
+you order press 0".
+
+When the customer sends his choice using DTMF key the system must send this choice to the CRM / Sales system.
+
+Solution
+========
+In order to implement the above case we have to switch from masterless configuration to Salt master and `Salt API <https://docs.saltproject.io/en/latest/ref/netapi/all/salt.netapi.rest_cherrypy.html>`__ setup.
+
+Here is the required master config with webhook server setup:
+
+.. code:: yaml
+  
+  rest_cherrypy:
+      port: 8000
+      address: 0.0.0.0
+      disable_ssl: False
+      ssl_crt: /etc/pki/tls/certs/localhost.crt
+      ssl_key: /etc/pki/tls/private/localhost.key
+      webhook_disable_auth: True
+      webhook_url: /hook
+      thread_pool: 1000
+      socket_queue_size: 300
+      collect_stats: True
+
+  reactor:
+    - salt/netapi/hook/sale:
+      - /etc/odoopbx/roots/reactor/sale.sls
+
+To generate the certificates use the following command:
+
+.. code:: sh
+
+  salt-call --local tls.create_self_signed_cert
+
+Next we have to create reactor file where we trigger originate AMI action:
+
+.. code:: yaml
+
+  {% set order_id = data['post'].get('order_id')  %}
+  {% set phone_number = data['post'].get('phone_number')  %}
+
+  verbose:
+    local.log.info:
+      - tgt: asterisk
+      - args:
+        - message: "ORDER_ID: {{ order_id }}"
+
+
+  originate_call:
+    local.asterisk.manager_action:
+      - tgt: asterisk
+      - kwarg:
+          action:
+            Action: Originate
+            Channel: PJSIP/provider/{{ phone_number }}
+            Context: sale-order-confirm
+            Exten: s
+            Priority: 1
+            Async: true
+            Variable: ORDER_ID={{ order_id }}
+
+Let get up Salt master and salt-api processed in debug mode and test the incoming webhook.
+
+Salt master:
+
+.. code:: sh
+
+  salt-master -l debug
+
+Salt API:
+
+.. code:: sh
+
+  salt-api -l debug
+
+Now let test it with curl utility:
+
+.. code:: sh
+
+  curl -k -X POST https://127.0.0.1:8000/hook/sale -d order_id=1 -d phone_number=100000
+
+Here what we must see in salt-api:
+
+.. code:: sh
+
+  [DEBUG   ] Sending event: tag = salt/netapi/hook/sale; data = {'body': 'order_id=1&phone_number=100000', 'post': {'order_id': '1', 'phone_number': '100000'}, 'headers': {'Remote-Addr': '127.0.0.1', 'User-Agent': 'curl/7.29.0', 'Host': '127.0.0.1:8000', 'Accept': '*/*', 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': '30'}, '_stamp': '2021-10-10T17:20:50.175959'}
+  [INFO    ] 127.0.0.1 - - [10/Oct/2021:17:20:50] "POST /hook/sale HTTP/1.1" 200 17 "" "curl/7.29.0"
+
+Salt master log:
+
+.. code:: sh
+
+    [DEBUG   ] Sending event: tag = 20211010172050695207; data = {'minions': ['asterisk'], '_stamp': '2021-10-10T17:20:50.708379'}
+    [DEBUG   ] Sending event: tag = salt/job/20211010172050695207/new; data = {'jid': '20211010172050695207', 'tgt_type': 'glob', 'tgt': 'asterisk', 'user': 'root', 'fun': 'log.info', 'arg': [{'__kwarg__': True, 'message': 'ORDER_ID: 1'}], 'minions': ['asterisk'], 'missing': [], '_stamp': '2021-10-10T17:20:50.708895'}
+    [DEBUG   ] Adding minions for job 20211010172050695207: ['asterisk']
+    [INFO    ] User root Published command log.info with jid 20211010172050695207
+    [DEBUG   ] Published command details {'fun': 'log.info', 'arg': [{'__kwarg__': True, 'message': 'ORDER_ID: 1'}], 'tgt': 'asterisk', 'jid': '20211010172050695207', 'ret': '', 'tgt_type': 'glob', 'user': 'root'}
+    [DEBUG   ] Sending event: tag = salt/job/20211010172050695207/ret/asterisk; data = {'cmd': '_return', 'id': 'asterisk', 'success': True, 'return': True, 'retcode': 0, 'jid': '20211010172050695207', 'fun': 'log.info', 'fun_args': [{'message': 'ORDER_ID: 1'}], '_stamp': '2021-10-10T17:20:50.839996'}
+    [DEBUG   ] Gathering reactors for tag salt/job/20211010172050695207/ret/asterisk
+    [DEBUG   ] LazyLoaded local_cache.prep_jid
+    [INFO    ] Got return from asterisk for job 20211010172050686770
+    [DEBUG   ] Sending event: tag = salt/job/20211010172050686770/ret/asterisk; data = {'cmd': '_return', 'id': 'asterisk', 'success': True, 'return': [{'Response': 'Success', 'ActionID': 'action/e3d8fc67-f8b7-4930-af2e-01b8a7fbb56b/1/12', 'Message': 'Originate successfully queued', 'content': ''}], 'retcode': 0, 'jid': '20211010172050686770', 'fun': 'asterisk.manager_action', 'fun_args': [{'action': {'Action': 'Originate', 'Channel': 'PJSIP/provider/100000', 'Context': 'sale-order-confirm', 'Exten': 's', 'Priority': 1, 'Async': True, 'Variable': 'ORDER_ID=1', 'timeout': 5, 'as_list': None, 'reply_channel': '1e5f3bdd6f114039a39e3f48e3f41352', '_stamp': '2021-10-10T17:20:51.095789'}}], '_stamp': '2021-10-10T17:20:51.118227'}
